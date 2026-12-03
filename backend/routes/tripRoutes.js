@@ -1,10 +1,36 @@
 const express = require("express");
 const Trip = require("../models/Trip");
 const JunctionAlert = require("../models/JunctionAlert");
+const User = require("../models/User");
 const junctions = require("../data/junctions");
 const calculateDistance = require("../utils/distance");
-const User = require("../models/User");
+const authMiddleware = require("../middleware/authMiddleware");
 const router = express.Router();
+const JunctionAssignment = require("../models/JunctionAssignment");
+
+// Resolve configured police officers for a fixed junction.
+// The junction assignment in data/junctions.js is the source of truth.
+function getAssignedOfficers(junction) {
+  return (junction.policeOfficers || [])
+    .filter((assignment) => assignment.policeId)
+    .map((assignment) => ({
+      officerId: assignment.policeId,
+      status: "ASSIGNED",
+      assignedAt: new Date(),
+      updatedAt: new Date()
+    }));
+}
+
+function emitToAssignedOfficers(io, assignments, eventName, payload) {
+  if (!io || !Array.isArray(assignments)) return;
+
+  for (const assignment of assignments) {
+    const officerId = assignment.officerId || assignment.policeId;
+    if (officerId) {
+      io.to(`police-${officerId}`).emit(eventName, payload);
+    }
+  }
+}
 
 // ==========================================
 // START EMERGENCY TRIP
@@ -190,7 +216,7 @@ router.put(
         );
       }
 
-      // Detect configured demo junctions near the ambulance.
+      // Detect configured junctions near the ambulance.
       const detectionRadius = 1000;
       const passedThreshold = 50;
 
@@ -230,7 +256,8 @@ router.put(
               longitude: junctionLng,
               distanceFromAmbulance: roundedDistance,
               status: "UPCOMING",
-              priority: trip.priority
+              priority: trip.priority,
+              assignedOfficers: getAssignedOfficers(junction)
             });
 
             console.log(
@@ -238,7 +265,7 @@ router.put(
             );
 
             if (io) {
-              io.to("police").emit("junction-alert", {
+              const alertPayload = {
                 alert: newAlert,
                 tripId: trip._id,
                 ambulanceId: trip.ambulanceId,
@@ -251,14 +278,24 @@ router.put(
                 message:
                   `🚨 Ambulance ${trip.ambulanceId} approaching ${junction.name}`,
                 timestamp: new Date().toISOString()
-              });
+              };
+
+              emitToAssignedOfficers(
+                io,
+                newAlert.assignedOfficers,
+                "junction-alert",
+                alertPayload
+              );
+
+              // Admin can monitor all junction alerts.
+              io.to("admin").emit("junction-alert", alertPayload);
             }
           } else if (existingAlert.status !== "PASSED") {
-            if (
-              existingAlert.distanceFromAmbulance <= 50 &&
+            if (              existingAlert.distanceFromAmbulance <= 50 &&
               distance > passedThreshold
             ) {
               existingAlert.status = "PASSED";
+
               console.log(
                 `✅ Junction passed: ${junction.name}`
               );
@@ -270,17 +307,27 @@ router.put(
             await existingAlert.save();
 
             if (io) {
-              io.to("police").emit(
+              const updatePayload = {
+                alertId: existingAlert._id,
+                tripId: trip._id,
+                ambulanceId: trip.ambulanceId,
+                junctionName: junction.name,
+                distanceFromAmbulance: roundedDistance,
+                status: existingAlert.status,
+                priority: trip.priority,
+                timestamp: new Date().toISOString()
+              };
+
+              emitToAssignedOfficers(
+                io,
+                existingAlert.assignedOfficers,
                 "junction-alert-update",
-                {
-                  tripId: trip._id,
-                  ambulanceId: trip.ambulanceId,
-                  junctionName: junction.name,
-                  distanceFromAmbulance: roundedDistance,
-                  status: existingAlert.status,
-                  priority: trip.priority,
-                  timestamp: new Date().toISOString()
-                }
+                updatePayload
+              );
+
+              io.to("admin").emit(
+                "junction-alert-update",
+                updatePayload
               );
             }
           }
@@ -291,6 +338,115 @@ router.put(
         message: "Ambulance location updated successfully",
         trip
       });
+
+// ==========================================
+// LIVE TRACKING FOR OPENSTREETMAP JUNCTIONS
+// ==========================================
+
+const configuredJunctionNames = junctions.map(
+  (junction) => junction.name
+);
+
+const routeAlerts = await JunctionAlert.find({
+  tripId,
+  status: { $ne: "PASSED" },
+  junctionName: { $nin: configuredJunctionNames }
+});
+
+for (const alert of routeAlerts) {
+  const junctionLat = Number(alert.latitude);
+  const junctionLng = Number(alert.longitude);
+
+  if (
+    !Number.isFinite(junctionLat) ||
+    !Number.isFinite(junctionLng)
+  ) {
+    continue;
+  }
+
+  const distance = Math.round(
+    calculateDistance(
+      lat,
+      lng,
+      junctionLat,
+      junctionLng
+    )
+  );
+
+  const previousDistance = Number(
+    alert.distanceFromAmbulance
+  );
+
+  // Mark the junction as passed after the ambulance
+  // crosses the 50-metre threshold.
+  if (previousDistance <= 50 && distance > 50) {
+    alert.status = "PASSED";
+    await alert.save();
+
+    const passedPayload = {
+      alertId: alert._id,
+      tripId: trip._id,
+      ambulanceId: trip.ambulanceId,
+      junctionName: alert.junctionName,
+      distanceFromAmbulance: distance,
+      status: "PASSED",
+      timestamp: new Date().toISOString()
+    };
+
+    if (io) {
+      emitToAssignedOfficers(
+        io,
+        alert.assignedOfficers,
+        "junction-alert-update",
+        passedPayload
+      );
+
+      io.to("admin").emit(
+        "junction-alert-update",
+        passedPayload
+      );
+    }
+
+    continue;
+  }
+
+  // Notify assigned officers while the ambulance
+  // is within 1 km of their junction.
+  if (distance <= 1000) {
+    alert.distanceFromAmbulance = distance;
+    await alert.save();
+
+    const updatePayload = {
+      alertId: alert._id,
+      tripId: trip._id,
+      ambulanceId: trip.ambulanceId,
+      junctionName: alert.junctionName,
+      latitude: junctionLat,
+      longitude: junctionLng,
+      distanceFromAmbulance: distance,
+      status: alert.status,
+      priority: trip.priority,
+      message:
+        `Ambulance ${trip.ambulanceId} is ${distance}m from ${alert.junctionName}`,
+      timestamp: new Date().toISOString()
+    };
+
+    if (io) {
+      emitToAssignedOfficers(
+        io,
+        alert.assignedOfficers,
+        "junction-alert-update",
+        updatePayload
+      );
+
+      io.to("admin").emit(
+        "junction-alert-update",
+        updatePayload
+      );
+    }
+  }
+}
+
     } catch (error) {
       console.error(
         "Update location error:",
@@ -304,9 +460,6 @@ router.put(
     }
   }
 );
-// ==========================================
-// GET ACTIVE TRIPS
-// ==========================================
 router.get("/active", async (req, res) => {
   try {
     const trips = await Trip.find({
@@ -470,33 +623,70 @@ router.put("/end/:tripId", async (req, res) => {
     });
   }
 });
+
 // ==========================================
-// GET ALL JUNCTION ALERTS
+// GET ALERTS ASSIGNED TO THE LOGGED-IN OFFICER
 // ==========================================
-router.get("/junction-alerts", async (req, res) => {
+router.get("/my-junction-alerts", authMiddleware, async (req, res) => {
   try {
-    const alerts = await JunctionAlert.find()
-      .sort({
-        createdAt: -1
+    if (req.user.role !== "police") {
+      return res.status(403).json({
+        message: "Only police officers can access assigned junction alerts."
       });
+    }
+
+    const alerts = await JunctionAlert.find({
+      "assignedOfficers.officerId": req.user._id
+    }).sort({ createdAt: -1 });
 
     return res.status(200).json({
-      message: "Junction alerts retrieved successfully",
+      message: "Your assigned junction alerts retrieved successfully",
       count: alerts.length,
       alerts
     });
   } catch (error) {
-    console.error(
-      "Get junction alerts error:",
-      error.message
-    );
-
+    console.error("Get assigned junction alerts error:", error.message);
     return res.status(500).json({
       message: "Server error",
       error: error.message
     });
   }
 });
+
+// ==========================================
+// GET ALL JUNCTION ALERTS
+// ==========================================
+// ==========================================
+// GET JUNCTION ALERTS FOR A TRIP
+// ==========================================
+router.get(
+  "/junction-alerts/:tripId",
+  async (req, res) => {
+    try {
+      const { tripId } = req.params;
+
+      const alerts = await JunctionAlert.find({
+        tripId: tripId
+      }).sort({ createdAt: -1 });
+
+      return res.status(200).json({
+        message: "Trip junction alerts retrieved successfully",
+        count: alerts.length,
+        alerts
+      });
+
+    } catch (error) {
+      console.error(
+        "Get trip junction alerts error:",
+        error.message
+      );
+
+      return res.status(500).json({
+        message: "Server error",
+      });
+    }
+  }
+);
 
 // ==========================================
 // GET JUNCTION ALERTS FOR A SPECIFIC TRIP
@@ -514,6 +704,12 @@ router.get(
       });
 
       return res.status(200).json({
+        message:
+          "Trip junction alerts retrieved successfully",
+        count: alerts.length,
+        alerts
+      });
+            return res.status(200).json({
         message:
           "Trip junction alerts retrieved successfully",
         count: alerts.length,
@@ -538,8 +734,15 @@ router.get(
 // ==========================================
 router.put(
   "/junction-alerts/status/:alertId",
+  authMiddleware,
   async (req, res) => {
     try {
+      if (req.user.role !== "police") {
+        return res.status(403).json({
+          message: "Only police officers can update junction alert status."
+        });
+      }
+
       const { alertId } = req.params;
       const { status } = req.body;
 
@@ -556,17 +759,7 @@ router.put(
         });
       }
 
-      const alert =
-        await JunctionAlert.findByIdAndUpdate(
-          alertId,
-          {
-            status
-          },
-          {
-            new: true,
-            runValidators: true
-          }
-        );
+      const alert = await JunctionAlert.findById(alertId);
 
       if (!alert) {
         return res.status(404).json({
@@ -574,26 +767,61 @@ router.put(
         });
       }
 
+      // An officer may update only an alert assigned to that officer.
+      const myAssignment = (alert.assignedOfficers || []).find(
+        (assignment) =>
+          String(assignment.officerId) === String(req.user._id)
+      );
+
+      if (!myAssignment) {
+        return res.status(403).json({
+          message: "This junction alert is not assigned to you."
+        });
+      }
+
+      alert.status = status;
+
+      // Keep the officer's individual assignment status in sync.
+      const assignmentStatus = {
+        UPCOMING: "ACCEPTED",
+        PREPARING: "CLEARING",
+        CLEARED: "CLEARED",
+        PASSED: "PASSED"
+      };
+
+      myAssignment.status = assignmentStatus[status];
+      myAssignment.updatedAt = new Date();
+
+      await alert.save();
+
       const io = req.app.get("io");
 
+      const updatePayload = {
+        alertId: alert._id,
+        tripId: alert.tripId,
+        ambulanceId: alert.ambulanceId,
+        junctionName: alert.junctionName,
+        status: alert.status,
+        priority: alert.priority,
+        officerId: req.user._id,
+        officerName: req.user.name,
+        timestamp: new Date().toISOString()
+      };
+
       if (io) {
-        io.to("police").emit(
+        io.to(`police-${req.user._id}`).emit(
           "junction-alert-update",
-          {
-            alertId: alert._id,
-            tripId: alert.tripId,
-            ambulanceId: alert.ambulanceId,
-            junctionName: alert.junctionName,
-            status: alert.status,
-            priority: alert.priority,
-            timestamp: new Date().toISOString()
-          }
+          updatePayload
+        );
+
+        io.to("admin").emit(
+          "junction-alert-update",
+          updatePayload
         );
       }
 
       return res.status(200).json({
-        message:
-          "Junction alert status updated successfully",
+        message: "Junction alert status updated successfully",
         alert
       });
     } catch (error) {
@@ -676,6 +904,7 @@ function distanceToRoute(
 
   return minimumDistance;
 }
+
 // ==========================================
 // DETECT TRAFFIC SIGNALS ALONG THE ROUTE
 // ==========================================
@@ -817,36 +1046,20 @@ router.post("/route-junctions", async (req, res) => {
     let lastOsmError = null;
 
     // Try a second public Overpass endpoint if the first is busy.
-    for (const endpoint of OVERPASS_ENDPOINTS) {
-      try {
-        const controller = new AbortController();
-
-        const timeoutId = setTimeout(
-          () => controller.abort(),
-          50000
-        );
-
-        let response;
-
-        try {
-          response = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-              "Content-Type":
-                "application/x-www-form-urlencoded;charset=UTF-8"
-            },
-            body: new URLSearchParams({
-              data: overpassQuery
-            }),
-            signal: controller.signal
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
+    for (const endpoint of OVERPASS_ENDPOINTS) {  
+          try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type":
+              "application/x-www-form-urlencoded"
+          },
+          body: `data=${encodeURIComponent(overpassQuery)}`
+        });
 
         if (!response.ok) {
           throw new Error(
-            `OpenStreetMap service returned HTTP ${response.status}`
+            `Overpass returned HTTP ${response.status}`
           );
         }
 
@@ -871,58 +1084,23 @@ router.post("/route-junctions", async (req, res) => {
     }
 
     // ==========================================
-// DEMO MODE FALLBACK
-// Use simulated signals when OpenStreetMap is unavailable.
-// These locations follow the ambulance's calculated route.
-// ==========================================
+    // REAL-DATA-ONLY MODE
+    // Do not generate simulated traffic signals.
+    // ==========================================
+    if (!osmData) {
+      return res.status(503).json({
+        success: false,
+        message:
+          "OpenStreetMap is currently unavailable. Please try again later.",
+        source: "OpenStreetMap",
+        junctions: [],
+        count: 0,
+        error:
+          lastOsmError?.message ||
+          "Traffic signal data unavailable"
+      });
+    }
 
-let detectionSource = "OpenStreetMap";
-
-if (!osmData) {
-  console.warn(
-    "OpenStreetMap unavailable. Using DEMO traffic signals."
-  );
-
-  detectionSource = "Demo Mode";
-
-  // Select up to five points spread along the route.
-  const numberOfDemoSignals = Math.min(
-    5,
-    Math.max(2, sampledRoute.length - 1)
-  );
-
-  const demoElements = [];
-
-  for (let i = 1; i <= numberOfDemoSignals; i++) {
-    const fraction =
-      i / (numberOfDemoSignals + 1);
-
-    const routeIndex = Math.min(
-      sampledRoute.length - 1,
-      Math.floor(fraction * (sampledRoute.length - 1))
-    );
-
-    const [latitude, longitude] =
-      sampledRoute[routeIndex];
-
-    demoElements.push({
-      type: "node",
-      id: `DEMO-${i}`,
-      lat: latitude,
-      lon: longitude,
-      tags: {
-        highway: "traffic_signals",
-        name: `Demo Traffic Signal ${i}`
-      }
-    });
-  }
-
-  // Continue through the existing detection logic.
-  // The rest of the route-junction endpoint remains intact.
-  osmData = {
-    elements: demoElements
-  };
-}
     const seenOsmIds = new Set();
 
     const detectedJunctions = (osmData.elements || [])
@@ -1000,7 +1178,8 @@ if (!osmData) {
       .sort(
         (a, b) => a.routeProgress - b.routeProgress
       );
-          // ==========================================
+
+    // ==========================================
     // SAVE DETECTED JUNCTION ALERTS
     // ==========================================
     for (const signal of detectedJunctions) {
@@ -1030,7 +1209,10 @@ if (!osmData) {
     const io = req.app.get("io");
 
     if (io) {
-      io.to("police").emit(
+      // OSM route signals are not the same as the seven configured
+      // junction assignments. Keep these pending and send them to admin
+      // rather than notifying every police officer.
+      io.to("admin").emit(
         "route-junctions-detected",
         {
           tripId,
@@ -1039,8 +1221,7 @@ if (!osmData) {
           junctions: detectedJunctions,
           count: detectedJunctions.length,
           source: "OpenStreetMap",
-          assignmentStatus:
-            "PENDING_POLICE_ASSIGNMENT",
+          assignmentStatus: "PENDING_POLICE_ASSIGNMENT",
           message: detectedJunctions.length
             ? `${detectedJunctions.length} mapped traffic signal(s) detected along the emergency route. Police assignment is pending.`
             : "No mapped traffic signals were found near this route.",
@@ -1085,9 +1266,23 @@ if (!osmData) {
     });
   }
 });
+
 // ==========================================
 // GET ALL REGISTERED POLICE OFFICERS
 // ==========================================
+// ==========================================
+// GET ALL REGISTERED POLICE OFFICERS
+// ==========================================
+
+
+// ==========================================
+// EXPORT ROUTER
+// Keep this at the very end of the file.
+// ==========================================
+// ==========================================
+// GET ALL REGISTERED POLICE OFFICERS
+// ==========================================
+
 router.get("/police-officers", async (req, res) => {
   try {
     const officers = await User.find({
@@ -1101,8 +1296,8 @@ router.get("/police-officers", async (req, res) => {
       count: officers.length,
       officers
     });
-  } catch (error) {
-    console.error("Fetch police officers error:", error.message);
+      } catch (error) {
+    console.error("Fetch police officers error:", error);
 
     return res.status(500).json({
       success: false,
@@ -1111,144 +1306,128 @@ router.get("/police-officers", async (req, res) => {
     });
   }
 });
-// ==========================================
-// EXPORT ROUTER
-// ==========================================
-module.exports = router;
+
 // ==========================================
 // ASSIGN A POLICE OFFICER TO A JUNCTION
 // ==========================================
-router.post("/junction-alerts/:alertId/assign", async (req, res) => {
-  try {
-    const { alertId } = req.params;
-    const { officerId } = req.body;
-
-    if (!officerId) {
-      return res.status(400).json({
-        success: false,
-        message: "Police officer ID is required"
-      });
-    }
-
-    const alert = await JunctionAlert.findById(alertId);
-
-    if (!alert) {
-      return res.status(404).json({
-        success: false,
-        message: "Junction alert not found"
-      });
-    }
-
-    const officer = await User.findOne({
-      _id: officerId,
-      role: "police"
-    });
-
-    if (!officer) {
-      return res.status(404).json({
-        success: false,
-        message: "Police officer not found"
-      });
-    }
-
-    const alreadyAssigned = alert.assignedOfficers.some(
-      (assignment) =>
-        assignment.officerId.toString() === officer._id.toString()
-    );
-
-    if (alreadyAssigned) {
-      return res.status(409).json({
-        success: false,
-        message: "This officer is already assigned to this junction"
-      });
-    }
-
-    alert.assignedOfficers.push({
-      officerId: officer._id,
-      status: "ASSIGNED",
-      assignedAt: new Date(),
-      updatedAt: new Date()
-    });
-
-    await alert.save();
-
-    const io = req.app.get("io");
-
-    const assignmentData = {
-      alertId: alert._id,
-      tripId: alert.tripId,
-      ambulanceId: alert.ambulanceId,
-      junctionName: alert.junctionName,
-      officerId: officer._id,
-      officerName: officer.name,
-      officerStatus: "ASSIGNED",
-      assignedOfficerCount: alert.assignedOfficers.length,
-      status: alert.status,
-      message: `Police officer ${officer.name} assigned to ${alert.junctionName}`,
-      timestamp: new Date().toISOString()
-    };
-
-    if (io) {
-      io.to("police").emit(
-        "junction-officer-assigned",
-        assignmentData
-      );
-
-      io.to(`ambulance-${alert.ambulanceId}`).emit(
-        "junction-officer-assigned",
-        assignmentData
-      );
-
-      io.to("admin").emit(
-        "junction-officer-assigned",
-        assignmentData
-      );
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: "Police officer assigned successfully",
-      assignedOfficerCount: alert.assignedOfficers.length,
-      alert,
-      officer: {
-        _id: officer._id,
-        name: officer.name
-      }
-    });
-  } catch (error) {
-    console.error("Assign police officer error:", error.message);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to assign police officer",
-      error: error.message
-    });
-  }
-});
-
-
-// ==========================================
-// UPDATE AN ASSIGNED OFFICER'S STATUS
-// ==========================================
-router.put(
-  "/junction-alerts/:alertId/officer-status",
+router.post(
+  "/junction-alerts/:alertId/assign",
   async (req, res) => {
     try {
       const { alertId } = req.params;
-      const { officerId, status } = req.body;
+      const { officerId } = req.body;
 
-      const validOfficerStatuses = [
-        "ACCEPTED",
-        "CLEARING",
-        "CLEARED",
-        "PASSED"
-      ];
-
-      if (!officerId || !validOfficerStatuses.includes(status)) {
+      if (!officerId) {
         return res.status(400).json({
           success: false,
-          message: "Valid officer ID and status are required",
-          validStatuses: validOfficerStatuses
+          message: "Please select a police officer."
+        });
+      }
+
+      const alert = await JunctionAlert.findById(alertId);
+
+      if (!alert) {
+        return res.status(404).json({
+          success: false,
+          message: "Junction alert not found."
+        });
+      }
+
+      const officer = await User.findOne({
+        _id: officerId,
+        role: "police"
+      });
+
+      if (!officer) {
+        return res.status(404).json({
+          success: false,
+          message: "Police officer not found."
+        });
+      }
+
+      const alreadyAssigned = alert.assignedOfficers.some(
+        (assignment) =>
+          String(assignment.officerId) === String(officer._id)
+      );
+
+      if (alreadyAssigned) {
+        return res.status(409).json({
+          success: false,
+          message: "This officer is already assigned to this junction."
+        });
+      }
+
+      alert.assignedOfficers.push({
+        officerId: officer._id,
+        status: "ASSIGNED",
+        assignedAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      await alert.save();
+
+      const io = req.app.get("io");
+
+      const assignmentData = {
+        alertId: alert._id,
+        tripId: alert.tripId,
+        ambulanceId: alert.ambulanceId,
+        junctionName: alert.junctionName,
+        officerId: officer._id,
+        officerName: officer.name,
+        officerStatus: "ASSIGNED",
+        assignedOfficerCount: alert.assignedOfficers.length
+      };
+
+      if (io) {
+        io.to("police").emit(
+          "junction-officer-assigned",
+          assignmentData
+        );
+
+        io.to("admin").emit(
+          "junction-officer-assigned",
+          assignmentData
+        );
+
+        io.to(`ambulance-${alert.ambulanceId}`).emit(
+          "junction-officer-assigned",
+          assignmentData
+        );
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: `Officer ${officer.name} assigned successfully to ${alert.junctionName}.`,
+        alert
+      });
+
+    } catch (error) {
+      console.error("Officer assignment error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to assign police officer.",
+        error: error.message
+      });
+    }
+  }
+);
+
+// ==========================================
+// UPDATE JUNCTION SIGNAL PRIORITY
+// ==========================================
+router.put(
+  "/junction-alerts/:alertId/signal-priority",
+  async (req, res) => {
+    try {
+      const { alertId } = req.params;
+      const { signalPriority } = req.body;
+
+      if (typeof signalPriority !== "boolean") {
+        return res.status(400).json({
+          success: false,
+          message: "signalPriority must be true or false"
         });
       }
 
@@ -1261,55 +1440,26 @@ router.put(
         });
       }
 
-      const assignment = alert.assignedOfficers.find(
-        (item) => item.officerId.toString() === officerId.toString()
-      );
-
-      if (!assignment) {
-        return res.status(403).json({
+      if (alert.status !== "PREPARING") {
+        return res.status(400).json({
           success: false,
-          message: "This officer is not assigned to this junction"
+          message: "Signal priority can only be changed when junction is PREPARING"
         });
       }
 
-      assignment.status = status;
-      assignment.updatedAt = new Date();
-
-      // Update the overall junction status from officer progress.
-      const allOfficersFinished = alert.assignedOfficers.every(
-        (item) => ["CLEARED", "PASSED"].includes(item.status)
-      );
-
-      const anyOfficerWorking = alert.assignedOfficers.some(
-        (item) => ["ACCEPTED", "CLEARING", "CLEARED"].includes(item.status)
-      );
-
-      if (status === "PASSED") {
-        alert.status = "PASSED";
-      } else if (allOfficersFinished) {
-        alert.status = "CLEARED";
-      } else if (anyOfficerWorking) {
-        alert.status = "PREPARING";
-      } else {
-        alert.status = "UPCOMING";
-      }
-
+      alert.signalPriority = signalPriority;
       await alert.save();
 
-      const officer = await User.findById(officerId).select("name");
-
-      const statusData = {
+      const signalData = {
         alertId: alert._id,
         tripId: alert.tripId,
         ambulanceId: alert.ambulanceId,
         junctionName: alert.junctionName,
-        officerId,
-        officerName: officer ? officer.name : "Police Officer",
-        officerStatus: assignment.status,
-        assignedOfficerCount: alert.assignedOfficers.length,
-        assignedOfficers: alert.assignedOfficers,
-        status: alert.status,
-        distanceFromAmbulance: alert.distanceFromAmbulance,
+        signalPriority: alert.signalPriority,
+        signalStatus: signalPriority ? "GREEN" : "NORMAL",
+        message: signalPriority
+          ? `Green signal priority activated at ${alert.junctionName}`
+          : `Signal priority released at ${alert.junctionName}`,
         timestamp: new Date().toISOString()
       };
 
@@ -1317,37 +1467,228 @@ router.put(
 
       if (io) {
         io.to("police").emit(
-          "junction-officer-status-update",
-          statusData
+          "junction-signal-priority-update",
+          signalData
         );
 
         io.to(`ambulance-${alert.ambulanceId}`).emit(
-          "junction-officer-status-update",
-          statusData
+          "junction-signal-priority-update",
+          signalData
         );
 
         io.to("admin").emit(
-          "junction-officer-status-update",
-          statusData
+          "junction-signal-priority-update",
+          signalData
         );
       }
 
       return res.status(200).json({
         success: true,
-        message: "Officer status updated successfully",
-        alert
+        message: signalData.message,
+        alert,
+        signalData
       });
+
     } catch (error) {
-      console.error("Update officer status error:", error.message);
+      console.error(
+        "Signal priority update error:",
+        error.message
+      );
 
       return res.status(500).json({
         success: false,
-        message: "Failed to update officer status",
+        message: "Failed to update signal priority",
         error: error.message
       });
     }
   }
 );
+// GET JUNCTIONS ASSIGNED TO LOGGED-IN POLICE OFFICER
+console.log("✅ MY-JUNCTIONS ROUTE REGISTERED");
+router.get("/my-junctions", authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== "police") {
+      return res.status(403).json({
+        message: "Police access only"
+      });
+    }
+
+    res.json({
+      success: true,
+      count: junctions.length,
+      junctions: junctions
+    });
+  } catch (error) {
+    res.status(500).json({
+      message: error.message
+    });
+  }
+});
+// ADMIN: GET ALL JUNCTIONS WITH THEIR ASSIGNED OFFICERS
+router.get("/admin/junctions", authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== "admin") {
+      return res.status(403).json({ message: "Admin access only" });
+    }
+
+    const assignments = await JunctionAssignment.find().lean();
+
+    const result = junctions.map((junction) => {
+      const junctionId = String(junction.id || junction._id || junction.name);
+
+      const assignment = assignments.find(
+        (a) => a.junctionId === junctionId
+      );
+
+      return {
+        ...junction,
+        junctionId,
+        assignedOfficer: assignment || null
+      };
+    });
+
+    res.json({ success: true, junctions: result });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
 
 
+// ADMIN: ASSIGN OFFICER TO A JUNCTION
+router.put(
+  "/admin/junctions/:junctionId/assign",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      if (req.user.role !== "admin") {
+        return res.status(403).json({ message: "Admin access only" });
+      }
 
+      const { officerId } = req.body;
+
+      const officer = await User.findOne({
+        _id: officerId,
+        role: "police"
+      });
+
+      if (!officer) {
+        return res.status(404).json({ message: "Police officer not found" });
+      }
+
+      const junction = junctions.find(
+        (j) =>
+          String(j.id || j._id || j.name) === req.params.junctionId
+      );
+
+      if (!junction) {
+        return res.status(404).json({ message: "Junction not found" });
+      }
+
+      const junctionId = String(
+        junction.id || junction._id || junction.name
+      );
+
+      const assignment = await JunctionAssignment.findOneAndUpdate(
+        { junctionId },
+        {
+          junctionId,
+          junctionName: junction.name,
+          officerId: officer._id,
+          officerName: officer.name
+        },
+        { new: true, upsert: true, runValidators: true }
+      );
+
+      const io = req.app.get("io");
+      if (io) {
+        io.to(`police-${officer._id}`).emit(
+          "junction-assignment-updated",
+          { junction: assignment }
+        );
+      }
+
+      res.json({ success: true, assignment });
+    } catch (error) {
+      res.status(500).json({ message: error.message });
+    }
+  }
+);
+
+
+// POLICE: GET ONLY THEIR ASSIGNED JUNCTIONS
+router.get("/junctions", authMiddleware, async (req, res) => {
+  try {
+    const assignments = await JunctionAssignment.find().lean();
+
+    const allJunctions = junctions.map((j) => {
+      const assignment = assignments.find(
+        (a) => a.junctionId === j.id
+      );
+
+      return {
+        ...j,
+        assignedOfficer: assignment || null
+      };
+    });
+
+    res.json({
+      success: true,
+      junctions: allJunctions
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+router.put(
+  "/junctions/:junctionId/assign",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const { officerId } = req.body;
+
+      const junction = junctions.find(
+        (j) => j.id === req.params.junctionId
+      );
+
+      if (!junction) {
+        return res.status(404).json({
+          message: "Junction not found"
+        });
+      }
+
+      const officer = await User.findOne({
+        _id: officerId,
+        role: "police"
+      });
+
+      if (!officer) {
+        return res.status(404).json({
+          message: "Police officer not found"
+        });
+      }
+
+      const assignment = await JunctionAssignment.findOneAndUpdate(
+        { junctionId: junction.id },
+        {
+          junctionId: junction.id,
+          junctionName: junction.name,
+          officerId: officer._id,
+          officerName: officer.name,
+          location: junction.location,
+          latitude: junction.latitude,
+          longitude: junction.longitude
+        },
+        { new: true, upsert: true, runValidators: true }
+      );
+
+      res.json({
+        success: true,
+        message: "Officer assigned successfully",
+        assignment
+      });
+    } catch (error) {
+      res.status(500).json({ message: error.message });
+    }
+  }
+);
+module.exports = router;

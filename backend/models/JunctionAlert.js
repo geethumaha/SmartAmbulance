@@ -73,6 +73,10 @@ const junctionAlertSchema = new mongoose.Schema(
       enum: ["UPCOMING", "PREPARING", "CLEARED", "PASSED"],
       default: "UPCOMING"
     },
+    signalPriority: {
+  type: Boolean,
+  default: false
+},
 
     priority: {
       type: String,
@@ -93,5 +97,4 @@ const JunctionAlert = mongoose.model(
   "JunctionAlert",
   junctionAlertSchema
 );
-
 module.exports = JunctionAlert;

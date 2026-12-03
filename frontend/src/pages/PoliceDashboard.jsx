@@ -9,18 +9,104 @@ import PoliceMap from "../components/PoliceMap";
 // POLICE DASHBOARD
 // ==========================================
 
-function PoliceDashboard() {
+function PoliceDashboard({ user ,token }) {
+   // Police GPS tracking
+  const [gpsStatus, setGpsStatus] = useState("Waiting for GPS permission");
 
+  const [policeSocket, setPoliceSocket] = useState(null);
+    // ==========================================
+  // POLICE LIVE GPS TRACKING
+  // ==========================================
+
+  useEffect(() => {
+    const socket = io("http://localhost:5000");
+    setPoliceSocket(socket);
+
+    let watchId = null;
+
+    socket.on("connect", () => {
+     const authToken =
+  token || sessionStorage.getItem("smartAmbulanceToken");
+
+socket.emit("join-police", {
+  token: authToken
+});
+    });
+
+    socket.on("police-location-saved", () => {
+      setGpsStatus("GPS location sent successfully");
+    });
+
+    socket.on("police-location-error", (data) => {
+      setGpsStatus(data?.message || "Unable to save GPS location");
+    });
+
+    if (!navigator.geolocation) {
+      setGpsStatus("GPS is not supported by this browser");
+    } else {
+      setGpsStatus("Requesting GPS permission...");
+
+      watchId = navigator.geolocation.watchPosition(
+        (position) => {
+          const latitude = position.coords.latitude;
+const longitude = position.coords.longitude;
+
+console.log("Police GPS:", latitude, longitude);
+
+const officerId = user?.id || user?._id;
+
+if (!officerId) {
+  setGpsStatus("Police officer ID not found. Please log in again.");
+  return;
+}
+
+socket.emit("police-location-update", {
+  officerId,
+  latitude,
+  longitude
+});
+
+setGpsStatus("Sending GPS location...");
+          // The logged-in officer ID must be supplied here.
+          // Do not use another officer's ID.
+        },
+        (error) => {
+          console.error("GPS error:", error.message);
+          setGpsStatus("GPS permission denied or unavailable");
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 5000,
+          timeout: 15000
+        }
+      );
+    }
+
+    return () => {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+      }
+
+      socket.disconnect();
+    };
+  }, [user?.id, user?._id]);
   // ==========================================
   // MAIN DATA
   // ==========================================
 
   const [trips, setTrips] = useState([]);
   const [alerts, setAlerts] = useState([]);
+  const [myJunctions, setMyJunctions] = useState([]);
+  const [junctionsList, setJunctionsList] = useState([]);
+const [selectedOfficers, setSelectedOfficers] = useState({});
 // Police officer assignment
 const [policeOfficers, setPoliceOfficers] = useState([]);
-const [selectedOfficers, setSelectedOfficers] = useState({});
+const [demoJunctionAssignments, setDemoJunctionAssignments] = useState({});
+const [demoSelectedOfficers, setDemoSelectedOfficers] = useState({});
+const [demoSignalPriority, setDemoSignalPriority] = useState({});
 const [assigningAlertId, setAssigningAlertId] = useState(null);
+const [selectedJunctionOfficers, setSelectedJunctionOfficers] = useState({});
+const [assigningJunctionId, setAssigningJunctionId] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const [message, setMessage] = useState("");
@@ -43,15 +129,19 @@ useEffect(() => {
 
   socket.on("connect", () => {
 
-    console.log(
-      "🔌 Police connected to Socket.IO:",
-      socket.id
-    );
+  console.log(
+    "🔌 Police connected to Socket.IO:",
+    socket.id
+  );
 
-    socket.emit("join-police");
+  const authToken =
+    token || sessionStorage.getItem("smartAmbulanceToken");
 
+  socket.emit("join-police", {
+    token: authToken
   });
 
+});
   socket.on("junction-alert", (data) => {
 
     console.log(
@@ -155,63 +245,112 @@ const fetchPoliceOfficers = async () => {
     );
   }
 };
+// FETCH ALL SEVEN JUNCTIONS
+const fetchAllJunctions = async () => {
+  try {
+    const authToken =
+      token || sessionStorage.getItem("smartAmbulanceToken");
 
-// ==========================================
-// LOAD POLICE OFFICERS
-// ==========================================
-useEffect(() => {
-  fetchPoliceOfficers();
-}, []);
+    const response = await axios.get(
+      "http://localhost:5000/api/trips/junctions",
+      {
+        headers: {
+          Authorization: `Bearer ${authToken}`
+        }
+      }
+    );
+
+    setJunctionsList(response.data.junctions || []);
+  } catch (error) {
+    console.error("Failed to fetch junctions:", error);
+  }
+};
+// ASSIGN OFFICER TO A PREDEFINED JUNCTION
+const assignOfficerToFixedJunction = async (junctionId) => {
+  const officerId = selectedJunctionOfficers[junctionId];
+
+  if (!officerId) {
+  setMessage("Please select a police officer.");
+  return;
+}
+
+try {
+  setAssigningJunctionId(junctionId);
+
+  const authToken =
+    token || sessionStorage.getItem("smartAmbulanceToken");
+
+  const response = await axios.put(
+    `http://localhost:5000/api/trips/junctions/${junctionId}/assign`,
+    { officerId },
+    {
+      headers: {
+        Authorization: `Bearer ${authToken}`
+      }
+    }
+  );
+
+  setMessage(response.data.message || "Officer assigned successfully!");
+
+  await fetchAllJunctions();
+
+} catch (error) {
+  console.error("Assignment failed:", error);
+  setMessage(error.response?.data?.message || "Assignment failed.");
+} finally {
+  setAssigningJunctionId(null);
+}
+};
 
   // ==========================================
   // GET JUNCTION ALERTS
   // ==========================================
+const fetchMyJunctions = async () => {
+  try {
+    const authToken =
+      token || sessionStorage.getItem("smartAmbulanceToken");
 
-  const fetchJunctionAlerts = async () => {
-
-    try {
-
-      const allAlerts = [];
-
-      for (const trip of trips) {
-
-        try {
-
-          const response = await axios.get(
-            `http://localhost:5000/api/trips/junction-alerts/${trip._id}`
-          );
-
-          if (response.data.alerts) {
-
-            allAlerts.push(
-              ...response.data.alerts
-            );
-
-          }
-
-        } catch (error) {
-
-          console.error(
-            `Failed to fetch alerts for ${trip.ambulanceId}`,
-            error
-          );
-
+    const response = await axios.get(
+      "http://localhost:5000/api/trips/my-junctions",
+      {
+        headers: {
+          Authorization: `Bearer ${authToken}`
         }
-
       }
+    );
 
-      setAlerts(allAlerts);
+    setMyJunctions(response.data.junctions || []);
+  } catch (error) {
+    console.error("Error fetching my junctions:", error);
+  }
+};
+useEffect(() => {
+  fetchMyJunctions();
+}, []);
+  
+const fetchJunctionAlerts = async () => {
+  try {
+    const authToken =
+      token || sessionStorage.getItem("smartAmbulanceToken");
 
-    } catch (error) {
+    const response = await axios.get(
+      "http://localhost:5000/api/trips/my-junction-alerts",
+      {
+        headers: {
+          Authorization: `Bearer ${authToken}`
+        }
+      }
+    );
 
-      console.error(
-        "Failed to fetch junction alerts:",
-        error
-      );
+    setAlerts(response.data.alerts || []);
 
-    }
-
-  };
+  } catch (error) {
+    console.error(
+      "Failed to fetch assigned junction alerts:",
+      error.response?.data || error.message
+    );
+  }
+};
 
 
   // ==========================================
@@ -234,20 +373,26 @@ useEffect(() => {
     // POLICE ROOM
     // ========================================
 
-    socket.on("connect", () => {
+    
+socket.on("connect", () => {
 
-      console.log(
-        "🔌 Police connected to Socket.IO:",
-        socket.id
-      );
+  console.log(
+    "🔌 Police connected to Socket.IO:",
+    socket.id
+  );
 
-      socket.emit("join-police");
+  const authToken =
+    token || sessionStorage.getItem("smartAmbulanceToken");
 
-      console.log(
-        "👮 Police dashboard joined Socket.IO room"
-      );
+  socket.emit("join-police", {
+    token: authToken
+  });
 
-    });
+  console.log(
+    "👮 Police dashboard joined Socket.IO room"
+  );
+
+});
 
     // ========================================
     // REAL-TIME EMERGENCY ALERT
@@ -566,54 +711,36 @@ useEffect(() => {
   // UPDATE JUNCTION STATUS
   // ==========================================
 
-  const updateAlertStatus = async (
-    alertId,
-    status
-  ) => {
-
-    try {
-
-      await axios.put(
-
-        `http://localhost:5000/api/trips/junction-alerts/status/${alertId}`,
-
-        {
-          status
+  
+const updateAlertStatus = async (alertId, status) => {
+  try {
+    const response = await axios.put(
+      `http://localhost:5000/api/trips/junction-alerts/status/${alertId}`,
+      { status },
+      {
+        headers: {
+          Authorization: `Bearer ${token}`
         }
+      }
+    );
 
-      );
+    setMessage(
+      response.data.message ||
+      `Junction marked as ${status}`
+    );
 
+    await fetchJunctionAlerts();
 
-      setMessage(
-        `✅ Junction marked as ${status}`
-      );
+  } catch (error) {
+    console.error("Junction status update error:", error);
 
+    setMessage(
+      error.response?.data?.message ||
+      "Failed to update junction status"
+    );
+  }
+};
 
-      await fetchJunctionAlerts();
-
-
-      setTimeout(() => {
-
-        setMessage("");
-
-      }, 3000);
-
-
-    } catch (error) {
-
-      console.error(
-        "Failed to update junction status:",
-        error
-      );
-
-
-      setMessage(
-        "❌ Failed to update junction status"
-      );
-
-    }
-
-  };
 // ==========================================
 // ASSIGN OFFICER TO JUNCTION
 // ==========================================
@@ -911,6 +1038,7 @@ const assignOfficerToJunction = async (alertId) => {
           "Arial, sans-serif",
         paddingBottom: "50px"
       }}
+      
     >
 
 
@@ -961,6 +1089,15 @@ const assignOfficerToJunction = async (alertId) => {
               Traffic Police Dashboard
             </h1>
 
+            <h2
+              style={{
+                margin: "10px 0 0",
+                color: "#2563eb",
+                fontSize: "20px"
+              }}
+            >
+              Welcome, {user?.name || "Police Officer"}
+            </h2>
 
             <p
               style={{
@@ -1001,6 +1138,20 @@ const assignOfficerToJunction = async (alertId) => {
         }}
       >
 
+        {/* LOGGED-IN OFFICER AND GPS STATUS */}
+        <section
+          style={{
+            background: "white",
+            padding: "15px 20px",
+            borderRadius: "10px",
+            marginBottom: "20px",
+            boxShadow: "0 2px 8px rgba(0,0,0,0.06)"
+          }}
+        >
+          <h3 style={{ marginTop: 0 }}>Officer Location Tracking</h3>
+          <p><strong>Officer:</strong> {user?.name || "Police Officer"}</p>
+          <p style={{ marginBottom: 0 }}><strong>GPS Status:</strong> {gpsStatus}</p>
+        </section>
 
         {/* ======================================
             REAL-TIME EMERGENCY ALERTS
@@ -1930,7 +2081,7 @@ const assignOfficerToJunction = async (alertId) => {
             value={officer._id}
             disabled={alreadyAssigned}
           >
-            {officer.name} ({officer.email})
+            {officer.name} 
           </option>
         );
       })}
@@ -2061,6 +2212,137 @@ const assignOfficerToJunction = async (alertId) => {
                   )}
 
                 </tbody>
+                {/* DEMO JUNCTIONS - SAME ROW STYLE AS AMBULANCE ALERTS */}
+{[
+  { id: "J001", name: "Ameerpet Junction", location: "Ameerpet, Hyderabad", ambulance: "AMB-DEMO-01", distance: 374 },
+  { id: "J002", name: "Punjagutta Junction", location: "Punjagutta, Hyderabad", ambulance: "AMB-DEMO-02", distance: 520 },
+  { id: "J003", name: "Paradise Junction", location: "Paradise, Secunderabad", ambulance: "AMB-DEMO-03", distance: 680 },
+  { id: "J004", name: "Begumpet Junction", location: "Begumpet, Hyderabad", ambulance: "AMB-DEMO-04", distance: 450 },
+  { id: "J005", name: "Lakdikapul Junction", location: "Lakdikapul, Hyderabad", ambulance: "AMB-DEMO-05", distance: 300 },
+  { id: "J006", name: "Tank Bund Junction", location: "Tank Bund, Hyderabad", ambulance: "AMB-DEMO-06", distance: 610 },
+  { id: "J007", name: "Secunderabad Junction", location: "Secunderabad, Hyderabad", ambulance: "AMB-DEMO-07", distance: 750 }
+].map((junction) => (
+  <tr key={junction.id} style={{ borderBottom: "1px solid #e2e8f0" }}>
+
+    <td style={tdStyle}>
+      <strong>🚑 {junction.ambulance}</strong>
+    </td>
+
+    <td style={tdStyle}>
+      🚦 <strong>{junction.name}</strong>
+      <div style={{ fontSize: "12px", marginTop: "4px" }}>
+        {junction.location}
+      </div>
+    </td>
+
+    <td style={tdStyle}>
+      <strong>{junction.distance} m</strong>
+    </td>
+
+    <td style={tdStyle}>
+      <span style={{
+        ...badgeStyle,
+        background: "#fee2e2",
+        color: "#dc2626"
+      }}>
+        Critical
+      </span>
+    </td>
+
+    <td style={tdStyle}>
+      <span style={{
+        ...badgeStyle,
+        background: "#fef3c7",
+        color: "#b45309"
+      }}>
+        PREPARING
+      </span>
+    </td>
+
+   <td style={tdStyle}>
+  {demoSignalPriority[junction.id] ? (
+    <span style={{
+      ...badgeStyle,
+      background: "#dcfce7",
+      color: "#166534"
+    }}>
+      🟢 PRIORITY ACTIVE
+    </span>
+  ) : (
+    <span>⚪ Normal</span>
+  )}
+</td>
+{/* POLICE OFFICERS */}
+<td style={tdStyle}>
+  <div style={{ minWidth: "300px" }}>
+    <strong>Assigned: 1</strong>
+
+    <div style={{ margin: "8px 0" }}>
+      👮 {demoJunctionAssignments[junction.id] || "Officer Ravi"} — 
+      {demoJunctionAssignments[junction.id] ? "ASSIGNED" : "CLEARING"}
+    </div>
+
+    <select
+      value={demoSelectedOfficers[junction.id] || ""}
+      onChange={(e) =>
+        setDemoSelectedOfficers((prev) => ({
+          ...prev,
+          [junction.id]: e.target.value
+        }))
+      }
+      style={{ padding: "10px", width: "100%" }}
+    >
+      <option value="">Select police officer</option>
+
+      {policeOfficers.map((officer) => (
+        <option key={officer._id} value={officer._id}>
+          {officer.name}
+        </option>
+      ))}
+    </select>
+
+    <button
+      onClick={() => assignDemoOfficer(junction.id)}
+      style={{ ...smallButtonStyle, marginTop: "10px" }}
+    >
+      Assign Officer
+    </button>
+  </div>
+</td>
+
+{/* SIGNAL ACTION */}
+<td style={tdStyle}>
+  {demoSignalPriority[junction.id] ? (
+    <button
+      onClick={() =>
+        setDemoSignalPriority((prev) => ({
+          ...prev,
+          [junction.id]: false
+        }))
+      }
+      style={releaseButtonStyle}
+    >
+      🔴 Release Priority
+    </button>
+  ) : (
+    <button
+      onClick={() =>
+        setDemoSignalPriority((prev) => ({
+          ...prev,
+          [junction.id]: true
+        }))
+      }
+      style={signalButtonStyle}
+    >
+      🟢 Give Signal Priority
+    </button>
+  )}
+</td>
+    
+
+    
+  </tr>
+))}
 
               </table>
 
